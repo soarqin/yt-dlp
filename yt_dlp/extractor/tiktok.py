@@ -3,6 +3,7 @@ import functools
 import hashlib
 import itertools
 import json
+import math
 import random
 import re
 import string
@@ -1725,4 +1726,590 @@ class TikTokLiveIE(TikTokBaseIE):
                 'creator': (('ownerInfo', 'owner'), 'nickname'),
                 'concurrent_view_count': (('user_count', ('liveRoomStats', 'userCount')), {int_or_none}),
             }, get_all=False),
+        }
+
+
+
+# The following functions are used to generate the a_bogus signature for Douyin Web API requests.
+# Ported from the streamget project's ab_sign.py.
+
+def _douyin_rc4_encrypt(plaintext: str, key: str) -> str:
+    s = list(range(256))
+    j = 0
+    for i in range(256):
+        j = (j + s[i] + ord(key[i % len(key)])) % 256
+        s[i], s[j] = s[j], s[i]
+    i = j = 0
+    result = []
+    for char in plaintext:
+        i = (i + 1) % 256
+        j = (j + s[i]) % 256
+        s[i], s[j] = s[j], s[i]
+        t = (s[i] + s[j]) % 256
+        result.append(chr(s[t] ^ ord(char)))
+    return ''.join(result)
+
+
+def _douyin_left_rotate(x: int, n: int) -> int:
+    n %= 32
+    return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+
+
+def _douyin_get_t_j(j: int) -> int:
+    if 0 <= j < 16:
+        return 2043430169
+    elif 16 <= j < 64:
+        return 2055708042
+    else:
+        raise ValueError('invalid j for constant Tj')
+
+
+def _douyin_ff_j(j: int, x: int, y: int, z: int) -> int:
+    if 0 <= j < 16:
+        return (x ^ y ^ z) & 0xFFFFFFFF
+    elif 16 <= j < 64:
+        return ((x & y) | (x & z) | (y & z)) & 0xFFFFFFFF
+    else:
+        raise ValueError('invalid j for bool function FF')
+
+
+def _douyin_gg_j(j: int, x: int, y: int, z: int) -> int:
+    if 0 <= j < 16:
+        return (x ^ y ^ z) & 0xFFFFFFFF
+    elif 16 <= j < 64:
+        return ((x & y) | (~x & z)) & 0xFFFFFFFF
+    else:
+        raise ValueError('invalid j for bool function GG')
+
+
+class _DouyinSM3:
+    def __init__(self):
+        self.reg = []
+        self.chunk = []
+        self.size = 0
+        self.reset()
+
+    def reset(self):
+        self.reg = [
+            1937774191, 1226093241, 388252375, 3666478592,
+            2842636476, 372324522, 3817729613, 2969243214
+        ]
+        self.chunk = []
+        self.size = 0
+
+    def write(self, data):
+        if isinstance(data, str):
+            a = list(data.encode('utf-8'))
+        else:
+            a = data
+        self.size += len(a)
+        f = 64 - len(self.chunk)
+        if len(a) < f:
+            self.chunk.extend(a)
+        else:
+            self.chunk.extend(a[:f])
+            while len(self.chunk) >= 64:
+                self._compress(self.chunk)
+                if f < len(a):
+                    self.chunk = a[f:min(f + 64, len(a))]
+                else:
+                    self.chunk = []
+                f += 64
+
+    def _fill(self):
+        bit_length = 8 * self.size
+        padding_pos = len(self.chunk)
+        self.chunk.append(0x80)
+        padding_pos = (padding_pos + 1) % 64
+        if 64 - padding_pos < 8:
+            padding_pos -= 64
+        while padding_pos < 56:
+            self.chunk.append(0)
+            padding_pos += 1
+        high_bits = bit_length // 4294967296
+        for i in range(4):
+            self.chunk.append((high_bits >> (8 * (3 - i))) & 0xFF)
+        for i in range(4):
+            self.chunk.append((bit_length >> (8 * (3 - i))) & 0xFF)
+
+    def _compress(self, data):
+        if len(data) < 64:
+            raise ValueError('compress error: not enough data')
+        w = [0] * 132
+        for t in range(16):
+            w[t] = (data[4 * t] << 24) | (data[4 * t + 1] << 16) | (data[4 * t + 2] << 8) | data[4 * t + 3]
+            w[t] &= 0xFFFFFFFF
+        for j in range(16, 68):
+            a = w[j - 16] ^ w[j - 9] ^ _douyin_left_rotate(w[j - 3], 15)
+            a = a ^ _douyin_left_rotate(a, 15) ^ _douyin_left_rotate(a, 23)
+            w[j] = (a ^ _douyin_left_rotate(w[j - 13], 7) ^ w[j - 6]) & 0xFFFFFFFF
+        for j in range(64):
+            w[j + 68] = (w[j] ^ w[j + 4]) & 0xFFFFFFFF
+        a, b, c, d, e, f, g, h = self.reg
+        for j in range(64):
+            ss1 = _douyin_left_rotate((_douyin_left_rotate(a, 12) + e + _douyin_left_rotate(_douyin_get_t_j(j), j)) & 0xFFFFFFFF, 7)
+            ss2 = ss1 ^ _douyin_left_rotate(a, 12)
+            tt1 = (_douyin_ff_j(j, a, b, c) + d + ss2 + w[j + 68]) & 0xFFFFFFFF
+            tt2 = (_douyin_gg_j(j, e, f, g) + h + ss1 + w[j]) & 0xFFFFFFFF
+            d = c
+            c = _douyin_left_rotate(b, 9)
+            b = a
+            a = tt1
+            h = g
+            g = _douyin_left_rotate(f, 19)
+            f = e
+            e = (tt2 ^ _douyin_left_rotate(tt2, 9) ^ _douyin_left_rotate(tt2, 17)) & 0xFFFFFFFF
+        self.reg[0] ^= a
+        self.reg[1] ^= b
+        self.reg[2] ^= c
+        self.reg[3] ^= d
+        self.reg[4] ^= e
+        self.reg[5] ^= f
+        self.reg[6] ^= g
+        self.reg[7] ^= h
+
+    def sum(self, data=None, output_format=None):
+        if data is not None:
+            self.reset()
+            self.write(data)
+        self._fill()
+        for f in range(0, len(self.chunk), 64):
+            self._compress(self.chunk[f:f + 64])
+        if output_format == 'hex':
+            result = ''.join(f'{val:08x}' for val in self.reg)
+        else:
+            result = []
+            for f in range(8):
+                c = self.reg[f]
+                result.append((c >> 24) & 0xFF)
+                result.append((c >> 16) & 0xFF)
+                result.append((c >> 8) & 0xFF)
+                result.append(c & 0xFF)
+        self.reset()
+        return result
+
+
+def _douyin_result_encrypt(long_str: str, num: str) -> str:
+    encoding_tables = {
+        's0': 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=',
+        's1': 'Dkdpgh4ZKsQB80/Mfvw36XI1R25+WUAlEi7NLboqYTOPuzmFjJnryx9HVGcaStCe=',
+        's2': 'Dkdpgh4ZKsQB80/Mfvw36XI1R25-WUAlEi7NLboqYTOPuzmFjJnryx9HVGcaStCe=',
+        's3': 'ckdp1h4ZKsUB80/Mfvw36XIgR25+WQAlEi7NLboqYTOPuzmFjJnryx9HVGDaStCe',
+        's4': 'Dkdpgh2ZmsQB80/MfvV36XI1R45-WUAlEixNLwoqYTOPuzKFjJnry79HbGcaStCe'
+    }
+    masks = [16515072, 258048, 4032, 63]
+    shifts = [18, 12, 6, 0]
+    encoding_table = encoding_tables[num]
+    result = ''
+    round_num = 0
+    long_int = _douyin_get_long_int(round_num, long_str)
+    total_chars = math.ceil(len(long_str) / 3 * 4)
+    for i in range(total_chars):
+        if i // 4 != round_num:
+            round_num += 1
+            long_int = _douyin_get_long_int(round_num, long_str)
+        index = i % 4
+        char_index = (long_int & masks[index]) >> shifts[index]
+        result += encoding_table[char_index]
+    return result
+
+
+def _douyin_get_long_int(round_num: int, long_str: str) -> int:
+    round_num = round_num * 3
+    char1 = ord(long_str[round_num]) if round_num < len(long_str) else 0
+    char2 = ord(long_str[round_num + 1]) if round_num + 1 < len(long_str) else 0
+    char3 = ord(long_str[round_num + 2]) if round_num + 2 < len(long_str) else 0
+    return (char1 << 16) | (char2 << 8) | char3
+
+
+def _douyin_gener_random(random_num: int, option: list) -> list:
+    byte1 = random_num & 255
+    byte2 = (random_num >> 8) & 255
+    return [
+        (byte1 & 170) | (option[0] & 85),
+        (byte1 & 85) | (option[0] & 170),
+        (byte2 & 170) | (option[1] & 85),
+        (byte2 & 85) | (option[1] & 170),
+    ]
+
+
+def _douyin_generate_random_str() -> str:
+    random_values = [0.123456789, 0.987654321, 0.555555555]
+    random_bytes = []
+    random_bytes.extend(_douyin_gener_random(int(random_values[0] * 10000), [3, 45]))
+    random_bytes.extend(_douyin_gener_random(int(random_values[1] * 10000), [1, 0]))
+    random_bytes.extend(_douyin_gener_random(int(random_values[2] * 10000), [1, 5]))
+    return ''.join(chr(b) for b in random_bytes)
+
+
+def _douyin_generate_rc4_bb_str(url_search_params: str, user_agent: str, window_env_str: str,
+                                suffix: str = 'cus', arguments=None) -> str:
+    if arguments is None:
+        arguments = [0, 1, 14]
+    sm3 = _DouyinSM3()
+    start_time = int(time.time() * 1000)
+    url_search_params_list = sm3.sum(sm3.sum(url_search_params + suffix))
+    cus = sm3.sum(sm3.sum(suffix))
+    ua_key = chr(0) + chr(1) + chr(14)
+    ua = sm3.sum(_douyin_result_encrypt(
+        _douyin_rc4_encrypt(user_agent, ua_key),
+        's3'
+    ))
+    end_time = start_time + 100
+    b = {
+        8: 3,
+        10: end_time,
+        15: {
+            'aid': 6383,
+            'pageId': 110624,
+            'boe': False,
+            'ddrt': 7,
+            'paths': {
+                'include': [{} for _ in range(7)],
+                'exclude': []
+            },
+            'track': {
+                'mode': 0,
+                'delay': 300,
+                'paths': []
+            },
+            'dump': True,
+            'rpU': 'hwj'
+        },
+        16: start_time,
+        18: 44,
+        19: [1, 0, 1, 5],
+    }
+
+    def split_to_bytes(num: int) -> list:
+        return [
+            (num >> 24) & 255,
+            (num >> 16) & 255,
+            (num >> 8) & 255,
+            num & 255
+        ]
+
+    start_time_bytes = split_to_bytes(b[16])
+    b[20] = start_time_bytes[0]
+    b[21] = start_time_bytes[1]
+    b[22] = start_time_bytes[2]
+    b[23] = start_time_bytes[3]
+    b[24] = int(b[16] / 256 / 256 / 256 / 256) & 255
+    b[25] = int(b[16] / 256 / 256 / 256 / 256 / 256) & 255
+    arg0_bytes = split_to_bytes(arguments[0])
+    b[26] = arg0_bytes[0]
+    b[27] = arg0_bytes[1]
+    b[28] = arg0_bytes[2]
+    b[29] = arg0_bytes[3]
+    b[30] = int(arguments[1] / 256) & 255
+    b[31] = (arguments[1] % 256) & 255
+    arg1_bytes = split_to_bytes(arguments[1])
+    b[32] = arg1_bytes[0]
+    b[33] = arg1_bytes[1]
+    arg2_bytes = split_to_bytes(arguments[2])
+    b[34] = arg2_bytes[0]
+    b[35] = arg2_bytes[1]
+    b[36] = arg2_bytes[2]
+    b[37] = arg2_bytes[3]
+    b[38] = url_search_params_list[21]
+    b[39] = url_search_params_list[22]
+    b[40] = cus[21]
+    b[41] = cus[22]
+    b[42] = ua[23]
+    b[43] = ua[24]
+    end_time_bytes = split_to_bytes(b[10])
+    b[44] = end_time_bytes[0]
+    b[45] = end_time_bytes[1]
+    b[46] = end_time_bytes[2]
+    b[47] = end_time_bytes[3]
+    b[48] = b[8]
+    b[49] = int(b[10] / 256 / 256 / 256 / 256) & 255
+    b[50] = int(b[10] / 256 / 256 / 256 / 256 / 256) & 255
+    b[51] = b[15]['pageId']
+    page_id_bytes = split_to_bytes(b[15]['pageId'])
+    b[52] = page_id_bytes[0]
+    b[53] = page_id_bytes[1]
+    b[54] = page_id_bytes[2]
+    b[55] = page_id_bytes[3]
+    b[56] = b[15]['aid']
+    b[57] = b[15]['aid'] & 255
+    b[58] = (b[15]['aid'] >> 8) & 255
+    b[59] = (b[15]['aid'] >> 16) & 255
+    b[60] = (b[15]['aid'] >> 24) & 255
+    window_env_list = [ord(char) for char in window_env_str]
+    b[64] = len(window_env_list)
+    b[65] = b[64] & 255
+    b[66] = (b[64] >> 8) & 255
+    b[69] = 0
+    b[70] = 0
+    b[71] = 0
+    b[72] = b[18] ^ b[20] ^ b[26] ^ b[30] ^ b[38] ^ b[40] ^ b[42] ^ b[21] ^ b[27] ^ b[31] ^ \
+            b[35] ^ b[39] ^ b[41] ^ b[43] ^ b[22] ^ b[28] ^ b[32] ^ b[36] ^ b[23] ^ b[29] ^ \
+            b[33] ^ b[37] ^ b[44] ^ b[45] ^ b[46] ^ b[47] ^ b[48] ^ b[49] ^ b[50] ^ b[24] ^ \
+            b[25] ^ b[52] ^ b[53] ^ b[54] ^ b[55] ^ b[57] ^ b[58] ^ b[59] ^ b[60] ^ b[65] ^ \
+            b[66] ^ b[70] ^ b[71]
+    bb = [
+        b[18], b[20], b[52], b[26], b[30], b[34], b[58], b[38], b[40], b[53], b[42], b[21],
+        b[27], b[54], b[55], b[31], b[35], b[57], b[39], b[41], b[43], b[22], b[28], b[32],
+        b[60], b[36], b[23], b[29], b[33], b[37], b[44], b[45], b[59], b[46], b[47], b[48],
+        b[49], b[50], b[24], b[25], b[65], b[66], b[70], b[71]
+    ]
+    bb.extend(window_env_list)
+    bb.append(b[72])
+    return _douyin_rc4_encrypt(
+        ''.join(chr(byte) for byte in bb),
+        chr(121)
+    )
+
+
+def _douyin_ab_sign(url_search_params: str, user_agent: str) -> str:
+    window_env_str = '1920|1080|1920|1040|0|30|0|0|1872|92|1920|1040|1857|92|1|24|Win32'
+    return _douyin_result_encrypt(
+        _douyin_generate_random_str() +
+        _douyin_generate_rc4_bb_str(url_search_params, user_agent, window_env_str),
+        's4'
+    ) + '='
+
+
+class DouyinLiveIE(InfoExtractor):
+    _VALID_URL = r'https?://live\.douyin\.com/(?P<id>[^/?#]+)'
+    IE_NAME = 'douyin:live'
+
+    _TESTS = [{
+        'url': 'https://live.douyin.com/746299965912',
+        'only_matching': True,
+    }]
+
+    @staticmethod
+    def _guess_resolution_from_url(url):
+        path = urllib.parse.urlparse(url).path
+        if '_md' in path:
+            return 640, 360
+        elif '_ld' in path:
+            return 853, 480
+        elif '_sd' in path:
+            return 1280, 720
+        elif '_hd' in path:
+            return 1920, 1080
+        elif '/stream-' in path:
+            return 1920, 1080
+        return None, None
+
+    def _real_extract(self, url):
+        web_rid = self._match_id(url)
+
+        headers = {
+            'Referer': 'https://live.douyin.com/',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
+        }
+
+        # The API requires a ttwid cookie which is set by visiting the live page.
+        # Fetch the page first if we don't already have the cookie.
+        if not self._get_cookies('https://live.douyin.com').get('ttwid'):
+            self._download_webpage(
+                url, web_rid, note='Fetching ttwid cookie', headers=headers, fatal=False)
+
+        query = {
+            'aid': '6383',
+            'app_name': 'douyin_web',
+            'live_id': '1',
+            'device_platform': 'web',
+            'language': 'zh-CN',
+            'browser_language': 'zh-CN',
+            'browser_platform': 'Win32',
+            'browser_name': 'Chrome',
+            'browser_version': '116.0.0.0',
+            'web_rid': web_rid,
+            'is_need_double_stream': 'false',
+            'msToken': '',
+        }
+
+        api = 'https://live.douyin.com/webcast/room/web/enter/?' + urllib.parse.urlencode(query)
+        a_bogus = _douyin_ab_sign(urllib.parse.urlparse(api).query, headers['User-Agent'])
+        api += '&a_bogus=' + a_bogus
+
+        response = self._download_json(api, web_rid, headers=headers, fatal=False)
+        if not response:
+            raise ExtractorError('Unable to fetch live room data', expected=True)
+
+        room_data = traverse_obj(response, ('data', 'data', 0, {dict}))
+        if not room_data:
+            raise ExtractorError('Unable to extract room data', expected=True)
+
+        status = int_or_none(room_data.get('status'))
+        if status == 4:
+            raise UserNotLive(video_id=web_rid)
+
+        anchor_name = traverse_obj(response, ('data', 'user', 'nickname', {str}))
+        title = traverse_obj(room_data, ('title', {str})) or anchor_name or web_rid
+
+        formats = []
+        get_quality = qualities(('LD', 'SD1', 'SD2', 'SD', 'HD1', 'HD', 'UHD', 'FULL_HD1', 'ORIGIN'))
+        parse_inner = lambda x: self._parse_json(x, None, fatal=False) or {}
+
+        stream_url = traverse_obj(room_data, ('stream_url', {dict})) or {}
+        stream_orientation = traverse_obj(stream_url, ('stream_orientation', {int})) or 1
+        pull_datas = stream_url.get('pull_datas')
+
+        if stream_orientation == 2 and pull_datas:
+                first_pull = list(pull_datas.values())[0]
+                stream_data = traverse_obj(first_pull, ('stream_data', {parse_inner}, 'data', {dict})) or {}
+                sorted_streams = []
+                for quality, s in stream_data.items():
+                    main = traverse_obj(s, ('main', {dict}))
+                    if not main:
+                        continue
+                    sdk_params = traverse_obj(main, ('sdk_params', {parse_inner})) or {}
+                    vbitrate = traverse_obj(sdk_params, ('vbitrate', {int_or_none}))
+                    if not vbitrate:
+                        continue
+                    resolution = sdk_params.get('resolution', '')
+                    width = height = None
+                    if resolution and 'x' in resolution:
+                        parts = resolution.split('x')
+                        if len(parts) == 2:
+                            width = int_or_none(parts[0])
+                            height = int_or_none(parts[1])
+                    sorted_streams.append({
+                        'quality': quality,
+                        'bitrate': vbitrate,
+                        'flv': main.get('flv', ''),
+                        'hls': main.get('hls', ''),
+                        'vcodec': sdk_params.get('VCodec', ''),
+                        'width': width,
+                        'height': height,
+                    })
+                sorted_streams.sort(key=lambda x: x['bitrate'], reverse=True)
+                for s in sorted_streams:
+                    if s['hls']:
+                        formats.append({
+                            'url': s['hls'],
+                            'ext': 'mp4',
+                            'protocol': 'm3u8_native',
+                            'format_id': f"hls-{s['quality']}",
+                            'quality': get_quality(s['quality']),
+                            'vcodec': s['vcodec'],
+                            'acodec': 'aac',
+                            'width': s['width'],
+                            'height': s['height'],
+                            'tbr': s['bitrate'] / 1000 if s['bitrate'] else None,
+                        })
+                    if s['flv']:
+                        formats.append({
+                            'url': s['flv'],
+                            'ext': 'flv',
+                            'format_id': f"flv-{s['quality']}",
+                            'quality': get_quality(s['quality']),
+                            'vcodec': s['vcodec'],
+                            'acodec': 'aac',
+                            'width': s['width'],
+                            'height': s['height'],
+                            'tbr': s['bitrate'] / 1000 if s['bitrate'] else None,
+                        })
+        else:
+            stream_data = traverse_obj(stream_url, (
+                'live_core_sdk_data', 'pull_data', 'stream_data',
+                {parse_inner}, 'data', {dict}), default={})
+
+            default_vcodec = ''
+            for quality, s in stream_data.items():
+                main = traverse_obj(s, ('main', {dict}))
+                if not main:
+                    continue
+                sdk_params = traverse_obj(main, ('sdk_params', {parse_inner})) or {}
+                vbitrate = traverse_obj(sdk_params, ('vbitrate', {int_or_none}))
+                vcodec = sdk_params.get('VCodec', '')
+                if vcodec and not default_vcodec:
+                    default_vcodec = vcodec
+
+                resolution = sdk_params.get('resolution', '')
+                width = height = None
+                if resolution and 'x' in resolution:
+                    parts = resolution.split('x')
+                    if len(parts) == 2:
+                        width = int_or_none(parts[0])
+                        height = int_or_none(parts[1])
+
+                flv_url = main.get('flv', '')
+                hls_url = main.get('hls', '')
+
+                if hls_url and vcodec and 'codec=' not in hls_url:
+                    hls_url += '&codec=' + vcodec
+                if flv_url and vcodec and 'codec=' not in flv_url:
+                    flv_url += '&codec=' + vcodec
+
+                if hls_url:
+                    formats.append({
+                        'url': hls_url,
+                        'ext': 'mp4',
+                        'protocol': 'm3u8_native',
+                        'format_id': f'hls-{quality}',
+                        'quality': get_quality(quality),
+                        'vcodec': vcodec,
+                        'acodec': 'aac',
+                        'width': width,
+                        'height': height,
+                        'tbr': vbitrate / 1000 if vbitrate else None,
+                    })
+                if flv_url:
+                    formats.append({
+                        'url': flv_url,
+                        'ext': 'flv',
+                        'format_id': f'flv-{quality}',
+                        'quality': get_quality(quality),
+                        'vcodec': vcodec,
+                        'acodec': 'aac',
+                        'width': width,
+                        'height': height,
+                        'tbr': vbitrate / 1000 if vbitrate else None,
+                    })
+
+            hls_map = traverse_obj(stream_url, ('hls_pull_url_map', {dict})) or {}
+            flv_map = traverse_obj(stream_url, ('flv_pull_url', {dict})) or {}
+            existing_urls = {f['url'] for f in formats}
+
+            for quality, hls_url in hls_map.items():
+                if hls_url and hls_url not in existing_urls:
+                    hls_width, hls_height = self._guess_resolution_from_url(hls_url)
+                    formats.append({
+                        'url': hls_url,
+                        'ext': 'mp4',
+                        'protocol': 'm3u8_native',
+                        'format_id': f'hls-{quality}',
+                        'quality': get_quality(quality),
+                        'vcodec': default_vcodec,
+                        'acodec': 'aac',
+                        'width': hls_width,
+                        'height': hls_height,
+                    })
+                    existing_urls.add(hls_url)
+
+            for quality, flv_url in flv_map.items():
+                if flv_url and flv_url not in existing_urls:
+                    flv_width, flv_height = self._guess_resolution_from_url(flv_url)
+                    formats.append({
+                        'url': flv_url,
+                        'ext': 'flv',
+                        'format_id': f'flv-{quality}',
+                        'quality': get_quality(quality),
+                        'vcodec': default_vcodec,
+                        'acodec': 'aac',
+                        'width': flv_width,
+                        'height': flv_height,
+                    })
+                    existing_urls.add(flv_url)
+
+        self._remove_duplicate_formats(formats)
+
+        if not formats:
+            raise ExtractorError('No stream formats found', expected=True)
+
+        return {
+            'id': web_rid,
+            'title': title,
+            'is_live': True,
+            'formats': formats,
+            'uploader': anchor_name,
+            'uploader_url': f'https://www.douyin.com/user/{web_rid}' if anchor_name else None,
+            '_format_sort_fields': ('quality', 'ext'),
         }

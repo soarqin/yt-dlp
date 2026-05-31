@@ -1956,6 +1956,7 @@ from .threespeak import (
 )
 from .tiktok import (
     DouyinIE,
+    DouyinLiveIE,
     TikTokCollectionIE,
     TikTokEffectIE,
     TikTokIE,
